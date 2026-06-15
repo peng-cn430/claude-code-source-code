@@ -109,7 +109,59 @@
 
 ---
 
-## 四、要点
+## 四、核心技术：本地 OS 级隔离原语
+
+**沙箱完全在用户本地启动**——跑在与 Claude Code 同一台机器、同一进程树里，
+只是把每条 Bash 命令用本地操作系统的隔离原语包一层再执行，没有任何东西上云。
+`@anthropic-ai/sandbox-runtime` 不发明新机制，而是组合调用各平台**内核自带的进程隔离能力**。
+
+### 4.1 Linux / WSL2 —— bubblewrap + seccomp + socat
+
+对应 `SandboxDependenciesTab.tsx` 检查的三个依赖：
+
+1. **bubblewrap（`bwrap`）** —— 主力隔离器，基于 Linux 内核的
+   **unprivileged user namespaces（非特权用户命名空间）**，无需 root：
+   - **mount namespace**：重建文件系统视图，用 bind-mount 把 `allowWrite` 目录可写挂入、
+     其余只读或挂 `/dev/null` 挡掉。前面的 denyWrite 列表就是这么落地的——
+     内核级 ro-bind，不是应用层检查。
+   - **PID / IPC / network namespace**：进程、IPC、网络栈隔离。
+   - 命令最终形如 `bwrap <一堆 --ro-bind/--bind/--unshare> -- /bin/sh -c '<cmd>'`。
+
+2. **seccomp-bpf filter** —— 系统调用过滤。依赖检查写明
+   "required to block unix domain sockets"：光靠 network namespace 仍可能通过
+   unix domain socket 与宿主进程通信绕过隔离，所以加载一段 BPF 过滤器在 syscall 层拦掉。
+   BPF 文件来自该包的 `vendor/seccomp/*`，经 `sandbox.seccomp.bpfPath` / `applyPath` 配置。
+
+3. **socat** —— 网络代理桥。沙箱内网络被 namespace 切断后，出站流量导到本地
+   **HTTP / SOCKS 代理**（`httpProxyPort` / `socksProxyPort`），由代理按
+   `allowedDomains` / `deniedDomains` 白黑名单放行或拒绝；socat 负责在 namespace 边界
+   用 unix socket 转发（`getLinuxHttpSocketPath` / `getLinuxSocksSocketPath`）。
+
+### 4.2 macOS —— Seatbelt
+
+- 用系统内置的 **Seatbelt（`sandbox-exec`）**，即 macOS 内核级 App Sandbox / TrustedBSD MAC 框架。
+- 通过生成 **`.sb` sandbox profile**（Scheme 语法策略文件）声明允许/禁止的文件读写路径、
+  网络访问，由内核强制执行。
+- 无需额外依赖（依赖检查显示 `seatbelt: built-in`），网络限制配合 log monitor 自动启用。
+
+### 4.3 佐证它是"本地、内核级"的细节
+
+- `setup.ts` 探测当前是否本身就跑在沙箱里：`getIsBubblewrapSandbox()`
+  （读 `CLAUDE_CODE_BUBBLEWRAP` / `IS_SANDBOX`）——`--dangerously-skip-permissions`
+  只允许在 Docker/bubblewrap 这类无网容器中使用。
+- 文件拒写靠 bwrap **挂载**实现（注释提到 bwrap 在宿主 cwd 留 0 字节挂载点幽灵文件，
+  需事后清理）——这是 mount namespace 的副作用，证明是真·内核挂载而非应用层拦截。
+- 两个降级开关：`enableWeakerNestedSandbox`（嵌套沙箱场景，如已在容器内再开沙箱、
+  user namespace 嵌套受限时降级）、`enableWeakerNetworkIsolation`。
+
+> **一句话**：它是本地无需 root 的 OS 级沙箱——Linux/WSL2 用
+> **bubblewrap（用户+mount+network 命名空间）+ seccomp-bpf（拦 syscall）+ socat/本地代理（域名白名单）**；
+> macOS 用 **Seatbelt（sandbox-exec + .sb profile）**。本质是借内核的命名空间、MAC 策略
+> 和 syscall 过滤来限制文件读写与网络，而不是在 JS 层做检查。
+
+---
+
+## 五、要点
 
 - 沙箱**默认关闭**，opt-in；底层是外部包 `@anthropic-ai/sandbox-runtime`，
   macOS 用 Seatbelt、Linux/WSL2 用 bubblewrap + socat + seccomp。
